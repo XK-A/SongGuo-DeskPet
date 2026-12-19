@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.wav
+*.mp4
+*.MP4
+*.LRF
+.DS_Store
+Thumbs.db
