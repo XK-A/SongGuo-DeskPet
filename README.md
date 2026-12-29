@@ -10,10 +10,13 @@
 
 ## 核心特性
 
-- **实时全双工音视频交互（`code/desk_pet_realtime.py`）**
-  - 基于 `MiniCPM-o-4.5-Realtime` WebSocket `mode=video` 全双工协议，1 秒同步节拍推送 640×480 视频帧与 16kHz 音频流，实测首帧推理壁钟延迟约 **138ms**。
-  - 播音期间自动发送静音帧并设置 `force_listen=True` 冻结画面，彻底抑制扬声器回声自激与持续自言自语。
-  - 24kHz Float32 PCM 解码 + `numpy` 2x 升采样至 48kHz + 单线程 FIFO 队列整句播放，消除嵌入式音频断续与爆裂声。
+- **O5 旗舰全双工音视频交互（`code/songguo_o5.py` · 推荐）**
+  - 升级接入 **`MiniCPM-o-5.5`** WebSocket `mode=video` 全双工协议，支持 `max_slice_nums=1` 轻量化 512×384 视觉帧与 16kHz 音频流同步推流。
+  - 完整模块化重构（`Config` / `EmmV5Motor` / `AudioCodec` / `WavTurnPlayer` / `FaceTracker` / `ActionRouter` / `SongGuoO5App`），全链路 `numpy` 向量化编解码与 24k→48k 上采样。
+  - 针对 AX630C 音频硬件独占优化：RAM (`/tmp/`) 双缓冲 WAV 整句播放 + 0.35s 尾静音防截断 + 播音期静默锁帧，彻底杜绝驱动死锁、回声自激与尾音截断。
+  - 极速 IPv4 连接、后台异步加载 NPU 人脸模型与 `numpy`、KV Cache 上限自动优雅重连，以及本地连续在座久坐轻晃提醒。
+- **初审版本（`code/desk_pet_realtime.py`）**
+  - 基于 `MiniCPM-o-4.5-Realtime` 的初审演示版（实测首帧推理延迟约 138ms）。
 - **端侧实时人脸锁定 & 具身动作**
   - 开机自动左右扫视找人（连续 2 帧置信度校验防误检）。
   - 独立 ~12Hz 本地 NPU `yolov8n_face` 人脸追踪线程 + EMA 低通滤波 + 动态变速，驱动张大头 28 闭环步进电机丝滑静音跟头。
@@ -58,7 +61,8 @@ SongGuo-DeskPet/
 │   ├── 背板.STEP
 │   └── 齿轮.STEP
 ├── code/
-│   ├── desk_pet_realtime.py    # 主力版：MiniCPM-o-4.5-Realtime WebSocket 全双工音视频
+│   ├── songguo_o5.py           # 旗舰版：MiniCPM-o-5.5 重构优化版（推荐）
+│   ├── desk_pet_realtime.py    # 初审版：MiniCPM-o-4.5-Realtime WebSocket 全双工音视频
 │   ├── desk_pet_v3.py          # 长待机版：本地 SenseVoice + MiniCPM-V + MiniCPM5 + VoxCPM2
 │   └── test_motor.py           # 张大头 Emm_V5.0 串口通信独立测试脚本
 └── README.md
@@ -69,10 +73,6 @@ SongGuo-DeskPet/
 ## 快速开始
 
 1. 在 [ModelBest 端侧开源模型开放平台](https://platform.modelbest.cn) 申请 API Key。
-2. 打开 `code/desk_pet_realtime.py`（或 `code/desk_pet_v3.py`），将顶部的：
-   ```python
-   API_KEY = "YOUR_MODELBEST_API_KEY"
-   ```
-   替换为你的真实 API Key。
+2. 打开 `code/songguo_o5.py`（或 `code/desk_pet_realtime.py` / `code/desk_pet_v3.py`），将配置中的 `YOUR_MODELBEST_API_KEY` 替换为你的真实 API Key（或设置环境变量 `MODELBEST_API_KEY`）。
 3. 在 Emm_V5.0 电机背面 OLED 菜单确认：**协议=`Emm_V5`、波特率=`115200`、地址=`1`、校验=`0x6B`、细分=`16`**。
-4. 使用 **MaixVision** 连接松果CAM，先运行 `code/test_motor.py` 验证串口通信，再运行 `code/desk_pet_realtime.py` 即可体验！
+4. 使用 **MaixVision** 连接松果CAM，先运行 `code/test_motor.py` 验证串口通信，再运行 `code/songguo_o5.py` 即可体验！
