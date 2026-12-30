@@ -12,9 +12,9 @@
 
 - **O5 旗舰全双工音视频交互（`code/songguo_o5.py` · 推荐）**
   - 升级接入 **`MiniCPM-o-5.5`** WebSocket `mode=video` 全双工协议，支持 `max_slice_nums=1` 轻量化 512×384 视觉帧与 16kHz 音频流同步推流。
-  - 完整模块化重构（`Config` / `EmmV5Motor` / `AudioCodec` / `WavTurnPlayer` / `FaceTracker` / `ActionRouter` / `SongGuoO5App`），全链路 `numpy` 向量化编解码与 24k→48k 上采样。
-  - 针对 AX630C 音频硬件独占优化：RAM (`/tmp/`) 双缓冲 WAV 整句播放 + 0.35s 尾静音防截断 + 播音期静默锁帧，彻底杜绝驱动死锁、回声自激与尾音截断。
-  - 极速 IPv4 连接、后台异步加载 NPU 人脸模型与 `numpy`、KV Cache 上限自动优雅重连，以及本地连续在座久坐轻晃提醒。
+  - **久坐主动开口关怀**：基于端侧 NPU 人脸在座计时，连续久坐超时自动触发闭环电机轻晃 + **`VoxCPM2`** 合成知性女声主动提醒喝水休息（复用单驱动安全播音锁，零冲突）。
+  - **跨会话持久化长期记忆**：自动提取并持久化用户称呼、偏好与每日在座时长（`/root/songguo_memory.json`），开机及 KV Cache 自动重连时无缝注入 `MiniCPM-o-5.5` 上下文。
+  - 针对 AX630C 音频硬件独占优化：全链路 `numpy` 向量化编解码、RAM (`/tmp/`) 双缓冲 WAV 防截尾、播音期静音锁帧与回合状态机，彻底杜绝驱动死锁、回声自激与尾音截断。
 - **初审版本（`code/desk_pet_realtime.py`）**
   - 基于 `MiniCPM-o-4.5-Realtime` 的初审演示版（实测首帧推理延迟约 138ms）。
 - **端侧实时人脸锁定 & 具身动作**

@@ -1,13 +1,12 @@
 """
 MiniCPM 火种计划 S2 · 智能硬件赛道
-「松果 (SongGuo)」O5 重构优化版 (MiniCPM-o-5.5 + 松果CAM + 张大头 Emm_V5.0)
+「松果 (SongGuo)」O5 终审旗舰版 (MiniCPM-o-5.5 + VoxCPM2 + 松果CAM + 张大头 Emm_V5.0)
 
-核心优化：
-1. 模块化分层：Config / EmmV5Motor / AudioCodec / WavTurnPlayer / FaceTracker / ActionRouter / SongGuoO5App
-2. 音频链路向量化：后台异步加载 NumPy，RMS/Float32编解码/48k上采样/淡入淡出全向量化，大幅降低 AX630C CPU 占用与推流抖动
-3. 零卡死且更跟手的播音引擎：WAV 双缓冲改存 RAM (/tmp/)，末尾自动补 0.35s 静音防截断，同时缩短无效尾静音等待
-4. 回合状态机 (turn_active)：修复长回复（如自我介绍）被中途截断或丢尾的问题，严防回声自言自语
-5. 极速启动 + KV 自愈重连 + 优雅退出（点击停止无报错堆栈）
+核心架构与创新：
+1. 端云异构协同：端侧 AX630C NPU (~12Hz yolov8n_face 锁脸/扫视/久坐统计) + 云端 MiniCPM-o-5.5 实时全模态大脑
+2. 久坐主动开口提醒：连续在座超时后，自动触发闭环电机轻晃 + VoxCPM2 合成知性女声主动关怀（复用单驱动安全播音锁）
+3. 跨会话持久化长期记忆 (/root/songguo_memory.json)：自动记录称呼、偏好与今日在座时长，开机与 KV 重连自动注入上下文
+4. 端侧全双工工程优化：NumPy 向量化编解码、RAM (/tmp/) 双缓冲 WAV 防截尾、回合状态机、IPv4 极速启动与优雅退出
 """
 
 from __future__ import annotations
@@ -15,14 +14,17 @@ from __future__ import annotations
 import array
 import asyncio
 import base64
+import datetime
 import inspect
 import json
 import os
 import queue
+import re
 import socket
 import struct
 import threading
 import time as pytime
+import urllib.request
 from dataclasses import dataclass
 
 import websockets
@@ -57,6 +59,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "【重要例外——自我介绍】：当对方问“你能做什么”“介绍一下你自己”时，不受20字限制，请用自然利落的语速完整说完下面这段话（不要缩略也不要拉长）："
     "“你好，我是松果，基于松果CAM和MiniCPM-o 5.5实时全模态模型打造的实体桌面AI伴侣。开机后我会自动扫视并平滑转头锁定你，平时能实时看懂桌面和物品、陪你聊天，也能在久坐疲惫时提醒你喝水休息，还能听指令转动身体。很高兴陪在你身边。”"
     "当对方喊“松果”时，直接简短回复“我在”或“怎么了”。如果没听清对方说什么，直接说“没听清，再说一遍”，绝对不要胡乱猜测。"
+    "当对方告诉你他的名字或让你记住某件事时，简短确认（例如“好，记住你叫XX”或“好，记住了，你喜欢XX”）。"
     "每次回答完对方的问题后立刻停下来安静等待，绝不要持续解说画面或自言自语。"
     "只有在你非常确定对方明确说出了“左转/右转/回正/转一圈”指令时，才分别回复“好的，向左转”“好的，向右转”“好的，回正”或“好的，转一圈”；平时绝对不要主动说这几个词。"
 )
@@ -64,9 +67,11 @@ DEFAULT_SYSTEM_PROMPT = (
 
 @dataclass
 class Config:
-    # 模型与网络（请替换为你自己的 ModelBest API Key，或通过环境变量 MODELBEST_API_KEY 传入）
+    # 模型与网络
     api_key: str = os.environ.get("MODELBEST_API_KEY", "YOUR_MODELBEST_API_KEY")
     model_name: str = "MiniCPM-o-5.5"
+    tts_model: str = "VoxCPM2"
+    api_base_url: str = "https://api.modelbest.cn/v1"
     mode: str = "video"
     max_kv_tokens: int = 7200
     ws_open_timeout_s: float = 8.0
@@ -83,6 +88,7 @@ class Config:
     tail_silence_s: float = 0.35
     play_drain_pad_s: float = 1.15
     play_cooldown_s: float = 0.55
+    proactive_voice_style: str = "(温柔知性的年轻女声，自然克制，语速适中)"
 
     # 视觉与编码
     cam_width: int = 640
@@ -105,14 +111,16 @@ class Config:
     motor_max_angle: float = 60.0
     allow_full_spin: bool = True
 
-    # 本地人脸跟踪与久坐提醒
+    # 本地人脸跟踪、久坐主动提醒与持久化记忆
     enable_face_track: bool = True
     face_conf_th: float = 0.65
     face_min_px: int = 48
     face_deadband_ratio: float = 0.05
     face_track_gain: float = 7.5
     face_track_invert: bool = False
-    sedentary_remind_min: int = 45  # 连续在座超过该分钟数轻晃提醒
+    sedentary_remind_min: int = 45  # 连续在座超过该分钟数主动开口+轻晃提醒（演示时可改为 1）
+    enable_proactive_voice: bool = True
+    memory_file: str = "/root/songguo_memory.json"
 
     @property
     def ws_url(self) -> str:
@@ -120,7 +128,120 @@ class Config:
 
 
 # ==============================================================================
-# 二、张大头 Emm_V5.0 闭环步进电机驱动
+# 二、跨会话持久化长期记忆
+# ==============================================================================
+
+class MemoryStore:
+    """持久化用户称呼、偏好与每日在座统计，开机与 KV 重连时自动注入 O5 上下文"""
+
+    def __init__(self, filepath: str):
+        self.filepath = filepath
+        self._lock = threading.Lock()
+        self.data: dict = {"user_name": "", "facts": [], "daily_stats": {}}
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.exists(self.filepath):
+            return
+        try:
+            with open(self.filepath, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+            print(
+                f"[Memory] 已加载长期记忆：称呼='{self.data.get('user_name')}', "
+                f"偏好条数={len(self.data.get('facts', []))}",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"[Memory] 读取失败，使用空记忆: {e}", flush=True)
+
+    def _save_locked(self) -> None:
+        try:
+            parent = os.path.dirname(self.filepath)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self.filepath, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[Memory] 保存失败: {e}", flush=True)
+
+    def _ensure_today_locked(self) -> dict:
+        key = datetime.datetime.now().strftime("%Y-%m-%d")
+        stats = self.data.setdefault("daily_stats", {})
+        if key not in stats:
+            stats[key] = {"sit_minutes": 0, "reminds": 0}
+            for old_k in sorted(stats.keys())[:-14]:
+                stats.pop(old_k, None)
+        return stats[key]
+
+    @property
+    def user_name(self) -> str:
+        with self._lock:
+            return str(self.data.get("user_name") or "").strip()
+
+    def add_sit_minute(self, delta: int = 1) -> None:
+        with self._lock:
+            st = self._ensure_today_locked()
+            st["sit_minutes"] = int(st.get("sit_minutes", 0)) + delta
+            self._save_locked()
+
+    def inc_reminds(self) -> None:
+        with self._lock:
+            st = self._ensure_today_locked()
+            st["reminds"] = int(st.get("reminds", 0)) + 1
+            self._save_locked()
+
+    def extract_from_reply(self, full_reply: str) -> None:
+        """从松果的自然确认回复中零开销抽取称呼与长期记忆"""
+        text = (full_reply or "").strip()
+        if not text:
+            return
+        changed = False
+        with self._lock:
+            m_name = re.search(r"记住(?:你|您)叫([\u4e00-\u9fa5A-Za-z0-9_]{1,12})", text)
+            if m_name:
+                name = m_name.group(1).strip()
+                if name and name != self.data.get("user_name"):
+                    self.data["user_name"] = name
+                    print(f"\n[Memory] 已记住用户称呼: {name}", flush=True)
+                    changed = True
+
+            m_fact = re.search(r"记住了[，,：:\s]*(.{3,28}?)(?:[。！？!?\n]|$)", text)
+            if m_fact:
+                fact = m_fact.group(1).strip(" ，。！？,.")
+                if fact and not fact.startswith("你叫"):
+                    facts = self.data.setdefault("facts", [])
+                    if fact not in facts:
+                        facts.append(fact)
+                        if len(facts) > 12:
+                            facts.pop(0)
+                        print(f"\n[Memory] 新增长期记忆: {fact}", flush=True)
+                        changed = True
+
+            if changed:
+                self._save_locked()
+
+    def build_system_prompt(self, base_prompt: str) -> str:
+        with self._lock:
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            name = str(self.data.get("user_name") or "").strip()
+            facts = list(self.data.get("facts", []))[-10:]
+            today = self._ensure_today_locked()
+            sit_min = int(today.get("sit_minutes", 0))
+
+        lines = [f"【当前记忆与状态】现在时间是 {now_str}。"]
+        if name:
+            lines.append(f"对方希望你称呼他为“{name}”。")
+        if facts:
+            lines.append("你记住的关于对方的信息：" + "；".join(facts) + "。")
+        if sit_min > 0:
+            lines.append(f"今天你已经陪伴对方在书桌前坐了约 {sit_min} 分钟。")
+        return base_prompt + "\n" + "".join(lines)
+
+
+# ==============================================================================
+# 三、张大头 Emm_V5.0 闭环步进电机驱动
 # ==============================================================================
 
 class EmmV5Motor:
@@ -211,7 +332,7 @@ class EmmV5Motor:
 
 
 # ==============================================================================
-# 三、向量化音频编解码 + RAM 双缓冲零卡死播放器
+# 四、向量化音频编解码 + RAM 双缓冲零卡死播放器 + VoxCPM2 主动播报
 # ==============================================================================
 
 SILENCE_F32_1S_B64 = base64.b64encode(b"\x00" * (16000 * 4)).decode("ascii")
@@ -369,6 +490,11 @@ class WavTurnPlayer:
             return
         self._play_q.put((pcm, sr))
 
+    def enqueue_pcm(self, pcm16: bytes, sample_rate: int) -> None:
+        """供主动关怀播报直接入队，复用同一硬件播音锁"""
+        if pcm16 and len(pcm16) >= int(sample_rate * 2 * 0.20):
+            self._play_q.put((pcm16, sample_rate))
+
     def _worker_loop(self) -> None:
         while True:
             raw_pcm, rate = self._play_q.get()
@@ -403,14 +529,88 @@ class WavTurnPlayer:
                 self._play_q.task_done()
 
 
+class ProactiveVoiceCare:
+    """使用 VoxCPM2 合成主动久坐关怀语音，并经由 WavTurnPlayer 安全播报"""
+
+    def __init__(self, cfg: Config, player: WavTurnPlayer):
+        self.cfg = cfg
+        self.player = player
+        self._busy = False
+
+    def speak_async(self, text: str) -> None:
+        if not self.cfg.enable_proactive_voice or self._busy or self.player.is_speaking:
+            return
+        self._busy = True
+        threading.Thread(target=self._run, args=(text,), daemon=True).start()
+
+    def _run(self, text: str) -> None:
+        try:
+            payload = json.dumps({
+                "model": self.cfg.tts_model,
+                "voice": "default",
+                "input": f"{self.cfg.proactive_voice_style}{text}",
+                "response_format": "wav",
+                "stream": False,
+            }, ensure_ascii=False).encode("utf-8")
+
+            req = urllib.request.Request(
+                f"{self.cfg.api_base_url}/audio/speech",
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {self.cfg.api_key}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read()
+                ct = resp.headers.get("Content-Type", "")
+
+            wav_chunks = bytearray()
+            if "text/event-stream" in ct or raw.startswith(b"event:"):
+                for line in raw.decode("utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                        b64 = obj.get("audio")
+                        if isinstance(b64, str) and b64:
+                            wav_chunks.extend(base64.b64decode(b64))
+                    except Exception:
+                        continue
+            else:
+                wav_chunks.extend(raw)
+
+            if len(wav_chunks) > 44:
+                pcm16, sr = AudioCodec.decode_model_audio_to_pcm16(bytes(wav_chunks), sr_hint=24000)
+                print(f"\n[Care·主动开口] {text}", flush=True)
+                self.player.enqueue_pcm(pcm16, sr)
+        except Exception as e:
+            print(f"\n[Care·语音降级仅轻晃] {e}", flush=True)
+        finally:
+            self._busy = False
+
+
 # ==============================================================================
-# 四、本地视觉跟踪 + 开机扫视 + 久坐计时
+# 五、本地视觉跟踪 + 开机扫视 + 久坐主动触发
 # ==============================================================================
 
 class FaceTracker:
-    def __init__(self, cfg: Config, motor: EmmV5Motor):
+    def __init__(
+        self,
+        cfg: Config,
+        motor: EmmV5Motor,
+        memory: MemoryStore,
+        care_voice: ProactiveVoiceCare,
+    ):
         self.cfg = cfg
         self.motor = motor
+        self.memory = memory
+        self.care_voice = care_voice
         self.cam = camera.Camera(cfg.cam_width, cfg.cam_height)
         self._cam_lock = threading.Lock()
         self.latest_img = None
@@ -423,6 +623,7 @@ class FaceTracker:
         # 久坐检测状态
         self._present_since: float | None = None
         self._last_seen_ts = 0.0
+        self._last_sit_log_ts = 0.0
         self._last_sedentary_alert_ts = 0.0
 
     def start(self) -> None:
@@ -459,13 +660,25 @@ class FaceTracker:
             self._last_seen_ts = now
             if self._present_since is None:
                 self._present_since = now
+                self._last_sit_log_ts = now
+
+            # 每在座满 1 分钟写入今日累计统计
+            if (now - self._last_sit_log_ts) >= 60.0:
+                self._last_sit_log_ts = now
+                self.memory.add_sit_minute(1)
+
             sat_s = now - self._present_since
             limit_s = self.cfg.sedentary_remind_min * 60.0
             if limit_s > 0 and sat_s >= limit_s and (now - self._last_sedentary_alert_ts) >= limit_s:
                 self._last_sedentary_alert_ts = now
-                print(f"\n[Care] 检测到已连续在座 {int(sat_s // 60)} 分钟，轻晃提醒休息", flush=True)
-                self.hold_manual(2.0)
+                mins = max(1, int(sat_s // 60))
+                print(f"\n[Care] 检测到已连续在座 {mins} 分钟，触发主动关怀提醒", flush=True)
+                self.memory.inc_reminds()
+                self.hold_manual(2.5)
                 self.motor.wiggle()
+                name = self.memory.user_name
+                prefix = f"{name}，" if name else ""
+                self.care_voice.speak_async(f"{prefix}你已经连续坐了{mins}分钟，起身喝口水、活动一下吧。")
         else:
             # 离开超过 2 分钟才重置久坐计时
             if self._present_since is not None and (now - self._last_seen_ts) > 120.0:
@@ -533,7 +746,7 @@ class FaceTracker:
 
 
 # ==============================================================================
-# 五、语音文本 -> 实体动作路由器
+# 六、语音文本 -> 实体动作路由器
 # ==============================================================================
 
 class ActionRouter:
@@ -575,7 +788,7 @@ class ActionRouter:
 
 
 # ==============================================================================
-# 六、松果 O5 主控应用
+# 七、松果 O5 主控应用
 # ==============================================================================
 
 class SongGuoO5App:
@@ -584,9 +797,11 @@ class SongGuoO5App:
         self.boot_t0 = pytime.perf_counter()
         self._ensure_ai_isp_off()
 
+        self.memory = MemoryStore(cfg.memory_file)
         self.motor = EmmV5Motor(cfg)
         self.player = WavTurnPlayer(cfg)
-        self.tracker = FaceTracker(cfg, self.motor)
+        self.care_voice = ProactiveVoiceCare(cfg, self.player)
+        self.tracker = FaceTracker(cfg, self.motor, self.memory, self.care_voice)
         self.actions = ActionRouter(self.motor, self.tracker)
 
         self.recorder = audio.Recorder(sample_rate=16000, format=audio.Format.FMT_S16_LE, channel=1)
@@ -627,10 +842,21 @@ class SongGuoO5App:
         ready_event = asyncio.Event()
         stop_sender = asyncio.Event()
         turn_active = False
+        turn_text_parts: list[str] = []
 
         print(f"\n[WS] 连接 {self.cfg.model_name}...", flush=True)
         async with websockets.connect(self.cfg.ws_url, **self._build_ws_kwargs()) as ws:
             print("[WS] 握手成功，等待就绪...", flush=True)
+
+            def _finish_turn() -> None:
+                nonlocal turn_active
+                turn_active = False
+                self.actions.reset()
+                if turn_text_parts:
+                    self.memory.extract_from_reply("".join(turn_text_parts))
+                    turn_text_parts.clear()
+                if self.player.has_buffered:
+                    self.player.flush()
 
             async def recv_loop() -> None:
                 nonlocal turn_active
@@ -648,10 +874,11 @@ class SongGuoO5App:
                     if mtype in ("session.queued", "session.queue_update"):
                         print(f"[WS 排队中] 位置={msg.get('position')}, 预计={msg.get('estimated_wait_s')}s", flush=True)
                     elif mtype in ("session.queue_done", "queue_done"):
+                        prompt_with_mem = self.memory.build_system_prompt(self.cfg.system_prompt)
                         await ws.send(json.dumps({
                             "type": "session.init",
                             "payload": {
-                                "system_prompt": self.cfg.system_prompt,
+                                "system_prompt": prompt_with_mem,
                                 "config": {"generate_audio": True, "tts_enabled": True},
                             },
                         }, ensure_ascii=False))
@@ -666,12 +893,8 @@ class SongGuoO5App:
                         "response.output_audio.delta", "response.listen", "response.done",
                     ):
                         kind = msg.get("kind", "")
-                        # 回合结束信号：冲刷整句音频并检查是否需要 KV 刷新
                         if mtype in ("response.listen", "response.done") or kind == "listen":
-                            turn_active = False
-                            self.actions.reset()
-                            if self.player.has_buffered:
-                                self.player.flush()
+                            _finish_turn()
                             if self.kv_cache_length >= self.cfg.max_kv_tokens:
                                 print(f"\n[WS] KV={self.kv_cache_length}，回合间隙自动重连刷新...", flush=True)
                                 stop_sender.set()
@@ -679,7 +902,6 @@ class SongGuoO5App:
                                 return
                             continue
 
-                        # 若正在播上一句且当前并非延续中的长回合，丢弃多余自言自语
                         if not turn_active and self.player.is_playing_hw:
                             continue
 
@@ -687,6 +909,7 @@ class SongGuoO5App:
                         txt = msg.get("text") or ""
                         if txt and (kind in ("", "text") or not msg.get("audio")):
                             print(txt, end="", flush=True)
+                            turn_text_parts.append(txt)
                             self.actions.feed(txt)
 
                         aud_b64 = msg.get("audio")
@@ -699,10 +922,7 @@ class SongGuoO5App:
                             self.player.append_chunk(pcm16, sr)
 
                         if msg.get("end_of_turn"):
-                            turn_active = False
-                            self.actions.reset()
-                            if self.player.has_buffered:
-                                self.player.flush()
+                            _finish_turn()
                     elif mtype == "session.closed":
                         print(f"\n[WS] 会话关闭: {msg.get('reason')}", flush=True)
                         stop_sender.set()
@@ -711,15 +931,12 @@ class SongGuoO5App:
                         print(f"\n[WS 报错] {msg}", flush=True)
 
             async def send_loop() -> None:
-                nonlocal turn_active
                 await ready_event.wait()
                 seq = 0
                 while self.running and not app.need_exit() and not stop_sender.is_set():
                     seq += 1
-                    # 仅在音频流真正停顿超过阈值时兜底冲刷（防止长回复被腰斩）
                     if self.player.has_buffered and (pytime.time() - self.player.last_append_ts) >= self.cfg.flush_stall_timeout_s:
-                        turn_active = False
-                        self.player.flush()
+                        _finish_turn()
 
                     # 播音或冷却期间绝不调用 recorder.record()，严防 AX630C 驱动死锁与回声
                     if self.player.is_speaking:
@@ -755,7 +972,7 @@ class SongGuoO5App:
             await asyncio.gather(recv_loop(), send_loop())
 
     async def run(self) -> None:
-        print(f"=== 松果 O5 重构版 ({self.cfg.model_name}) 启动中 ===", flush=True)
+        print(f"=== 松果 O5 终审旗舰版 ({self.cfg.model_name}) 启动中 ===", flush=True)
         self.tracker.start()
         first_boot = True
         try:
